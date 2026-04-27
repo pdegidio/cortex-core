@@ -176,4 +176,15 @@ MIT — see [LICENSE](LICENSE). Commercial use is allowed and encouraged.
 - Discussions: [GitHub Discussions](https://github.com/pdegidio/cortex-core/discussions)
 - Italian: see [README.it.md](README.it.md)
 
-If you find this useful, the paid bundle on Gumroad includes the troubleshooting documentation and email support.
+## Want to support the project?
+
+Two ways to back this:
+
+**Get just Cortex Core (€25)** with email support and update notifications:
+👉 [paolodegidio.gumroad.com/l/wdssne](https://paolodegidio.gumroad.com/l/wdssne)
+
+**Get the Pro bundle (€35)** — Cortex Core + the AI log monitor (Cortex), 20% off vs buying separately:
+👉 [paolodegidio.gumroad.com/l/xixnpn](https://paolodegidio.gumroad.com/l/xixnpn)
+
+The GitHub version is and will stay 100% free under MIT.
+
