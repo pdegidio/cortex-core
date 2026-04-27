@@ -1,0 +1,357 @@
+# =============================================================================
+#  Cortex Core — Self-hosted media stack with VPN, 2FA and reverse proxy
+#  https://github.com/pdegidio/cortex-core
+#
+#  WHAT THIS GIVES YOU
+#  -------------------
+#  A pre-wired Docker stack with everything a homelab media server needs:
+#  Sonarr, Radarr, Prowlarr, qBittorrent (tunnelled through Gluetun),
+#  Plex, Tautulli, Flaresolverr, NGINX Proxy Manager, Authelia (2FA),
+#  CrowdSec (firewall), Uptime Kuma, ntfy, Watchtower.
+#
+#  HOW TO START
+#  ------------
+#  1. Copy `.env.example` to `.env` and fill in your values
+#  2. Run `./install.sh` for an interactive setup, OR
+#     run `docker compose up -d` directly if you've already configured `.env`
+#  3. Open http://YOUR_HOST:81 to configure NGINX Proxy Manager
+#     (default: admin@example.com / changeme — change immediately)
+#
+#  PORTS USED ON THE HOST
+#  ----------------------
+#    80   - HTTP (NGINX Proxy Manager, public)
+#    81   - NPM admin interface
+#    443  - HTTPS (NGINX Proxy Manager, public)
+#    3001 - Uptime Kuma
+#    7878 - Radarr
+#    8090 - ntfy
+#    8111 - qBittorrent web UI (via Gluetun)
+#    8181 - Tautulli
+#    8191 - Flaresolverr
+#    8989 - Sonarr
+#    9091 - Authelia
+#    9696 - Prowlarr
+#    8180 - CrowdSec API (LAPI)
+#    32400 - Plex (host network)
+# =============================================================================
+
+networks:
+  # frontend: NGINX-exposed services
+  frontend:
+    name: cortex_frontend
+    driver: bridge
+
+  # backend: services that talk to each other but stay private
+  backend:
+    name: cortex_backend
+    driver: bridge
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # Gluetun — VPN container. qBittorrent uses its network namespace.
+  # Supports many VPN providers (Mullvad, NordVPN, ProtonVPN, AirVPN, etc.)
+  # See https://github.com/qdm12/gluetun-wiki for the full list.
+  # ---------------------------------------------------------------------------
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      # Provider (mullvad, protonvpn, private internet access, nordvpn, airvpn, ...)
+      - VPN_SERVICE_PROVIDER=${VPN_PROVIDER}
+      - VPN_TYPE=${VPN_TYPE:-wireguard}
+      # WireGuard credentials (Mullvad, ProtonVPN, AirVPN, Surfshark WG)
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:-}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:-}
+      # OpenVPN credentials (PIA, ExpressVPN, most NordVPN setups)
+      - OPENVPN_USER=${OPENVPN_USER:-}
+      - OPENVPN_PASSWORD=${OPENVPN_PASSWORD:-}
+      # PIA-specific: port forwarding (needed for incoming torrent connections)
+      - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
+      - VPN_PORT_FORWARDING_PROVIDER=${VPN_PORT_FORWARDING_PROVIDER:-}
+      # Server location: SERVER_COUNTRIES for most, SERVER_REGIONS for PIA
+      - SERVER_COUNTRIES=${VPN_COUNTRIES:-}
+      - SERVER_REGIONS=${VPN_REGIONS:-}
+      - SERVER_CITIES=${VPN_CITIES:-}
+      # DNS leak protection
+      - DNS_KEEP_NAMESERVER=off
+      - DOT=on
+      - TZ=${TZ:-Europe/Rome}
+      - HEALTH_VPN_DURATION_INITIAL=30s
+      - HEALTH_TARGET_ADDRESS=cloudflare.com:443
+    ports:
+      # qBittorrent web UI is exposed through gluetun's network
+      - "${QBITTORRENT_PORT:-8111}:8111"
+      # Torrent listening port (TCP+UDP)
+      - "${TORRENT_PORT:-6881}:6881"
+      - "${TORRENT_PORT:-6881}:6881/udp"
+    volumes:
+      - ${CONFIG_DIR}/gluetun:/gluetun
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # qBittorrent — runs inside gluetun's network namespace (all traffic VPN'd).
+  # If gluetun is down, qBittorrent has no network. This is by design.
+  # ---------------------------------------------------------------------------
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_started
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Rome}
+      - WEBUI_PORT=8111
+    volumes:
+      - ${CONFIG_DIR}/qbittorrent:/config
+      - ${DOWNLOADS_DIR}:/downloads
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Prowlarr — indexer manager. Speaks to Sonarr/Radarr to push indexers.
+  # ---------------------------------------------------------------------------
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Rome}
+    volumes:
+      - ${CONFIG_DIR}/prowlarr:/config
+    ports:
+      - "9696:9696"
+    networks:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Sonarr — TV show automation
+  # ---------------------------------------------------------------------------
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Rome}
+    volumes:
+      - ${CONFIG_DIR}/sonarr:/config
+      - ${MEDIA_DIR}/TVSeries:/tv
+      - ${DOWNLOADS_DIR}:/downloads
+    ports:
+      - "8989:8989"
+    networks:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Radarr — movie automation
+  # ---------------------------------------------------------------------------
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Rome}
+    volumes:
+      - ${CONFIG_DIR}/radarr:/config
+      - ${MEDIA_DIR}/Movies:/movies
+      - ${DOWNLOADS_DIR}:/downloads
+    ports:
+      - "7878:7878"
+    networks:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Flaresolverr — bypasses Cloudflare protection on indexers
+  # Prowlarr is configured to point at this container.
+  # ---------------------------------------------------------------------------
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      - LOG_LEVEL=${FLARESOLVERR_LOG_LEVEL:-info}
+      - LOG_HTML=false
+      - CAPTCHA_SOLVER=none
+      - TZ=${TZ:-Europe/Rome}
+    ports:
+      - "8191:8191"
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Plex — media server. Uses host networking for proper Plex Discovery.
+  # ---------------------------------------------------------------------------
+  plex:
+    image: lscr.io/linuxserver/plex:latest
+    container_name: plex
+    network_mode: host
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Rome}
+      - VERSION=docker
+      - PLEX_CLAIM=${PLEX_CLAIM:-}
+    volumes:
+      - ${CONFIG_DIR}/plex:/config
+      - ${MEDIA_DIR}:/media
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Tautulli — Plex statistics and notifications
+  # ---------------------------------------------------------------------------
+  tautulli:
+    image: ghcr.io/tautulli/tautulli:latest
+    container_name: tautulli
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Rome}
+    volumes:
+      - ${CONFIG_DIR}/tautulli:/config
+    ports:
+      - "8181:8181"
+    networks:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # NGINX Proxy Manager — reverse proxy with web UI for SSL/Let's Encrypt
+  # Default admin (CHANGE IMMEDIATELY): admin@example.com / changeme
+  # ---------------------------------------------------------------------------
+  nginx-proxy-manager:
+    image: jc21/nginx-proxy-manager:latest
+    container_name: nginx-proxy-manager
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - DISABLE_IPV6=true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "81:81"
+    volumes:
+      - ${CONFIG_DIR}/nginx-proxy-manager/data:/data
+      - ${CONFIG_DIR}/nginx-proxy-manager/letsencrypt:/etc/letsencrypt
+    networks:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Authelia — authentication and 2FA portal in front of NGINX
+  # Configure /config/configuration.yml with your auth method (LDAP/file)
+  # See docs/authelia-setup.md for a working example
+  # ---------------------------------------------------------------------------
+  authelia:
+    image: authelia/authelia:latest
+    container_name: authelia
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+    volumes:
+      - ${CONFIG_DIR}/authelia:/config
+    ports:
+      - "9091:9091"
+    networks:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # ntfy — push notification server (self-hosted alternative to Pushover)
+  # Used by Sonarr/Radarr/Watchtower/CrowdSec for alerts to your phone.
+  # ---------------------------------------------------------------------------
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: ntfy
+    command: serve
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+    ports:
+      - "${NTFY_PORT:-8090}:80"
+    volumes:
+      - ${CONFIG_DIR}/ntfy/cache:/var/cache/ntfy
+      - ${CONFIG_DIR}/ntfy/data:/etc/ntfy
+    networks:
+      - frontend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Uptime Kuma — uptime monitor with web UI and notification integrations
+  # ---------------------------------------------------------------------------
+  uptime-kuma:
+    image: louislam/uptime-kuma:1
+    container_name: uptime-kuma
+    volumes:
+      - ${CONFIG_DIR}/uptime-kuma:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "3001:3001"
+    networks:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # CrowdSec — community-driven IPS, blocks malicious IPs based on shared signals
+  # Reads NGINX Proxy Manager logs for analysis.
+  # ---------------------------------------------------------------------------
+  crowdsec:
+    image: crowdsecurity/crowdsec:latest
+    container_name: crowdsec
+    environment:
+      - GID=${PGID:-1000}
+      - COLLECTIONS=crowdsecurity/nginx-proxy-manager crowdsecurity/linux
+      - TZ=${TZ:-Europe/Rome}
+    volumes:
+      - ${CONFIG_DIR}/crowdsec/conf:/etc/crowdsec
+      - ${CONFIG_DIR}/crowdsec/data:/var/lib/crowdsec/data
+      # Read NPM logs to detect attacks at the proxy layer
+      - ${CONFIG_DIR}/nginx-proxy-manager/data/logs:/var/log/npm:ro
+    ports:
+      - "8180:8080"
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Watchtower — automatic Docker image updates
+  # Configured for MONITOR-only mode by default (notifies, doesn't update).
+  # Set WATCHTOWER_MONITOR_ONLY=false in .env to enable auto-updates.
+  # Schedule below: every day at 04:00 (cron format with seconds)
+  # ---------------------------------------------------------------------------
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: watchtower
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+      - WATCHTOWER_NOTIFICATIONS=shoutrrr
+      - WATCHTOWER_NOTIFICATION_URL=generic+${NTFY_URL:-http://ntfy}/${NTFY_TOPIC:-homelab-system}?title=Watchtower
+      - WATCHTOWER_NOTIFICATION_REPORT=true
+      - WATCHTOWER_SCHEDULE=${WATCHTOWER_SCHEDULE:-0 0 4 * * *}
+      - WATCHTOWER_MONITOR_ONLY=${WATCHTOWER_MONITOR_ONLY:-true}
+      - WATCHTOWER_CLEANUP=false
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - backend
+    restart: unless-stopped
